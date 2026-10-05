@@ -49,31 +49,35 @@ Or build it yourself with `cargo build --release`, which needs no such ritual.
 
 ### With Nix
 
-The repository is a flake, so you can run it without installing anything:
+The flake exposes the binary as a package, so nothing has to be downloaded or
+unquarantined:
 
 ```
-nix run github:ast/ahole -- send holiday/
+nix run github:ast/ahole -- send ./some-dir
+nix profile install github:ast/ahole
 ```
 
-To have it on a NixOS machine for good, take the flake as an input and add its
-overlay, which puts `ahole` in `pkgs`:
+In a NixOS flake, take the input and register the overlay, which is what makes
+`pkgs.ahole` exist everywhere in that flake -- including inside home-manager
+when it runs with `useGlobalPkgs = true`:
 
 ```nix
 # flake.nix
 inputs.ahole = {
   url = "github:ast/ahole";
-  inputs.nixpkgs.follows = "nixpkgs";
+  inputs.nixpkgs.follows = "nixpkgs";   # one nixpkgs, one rustc
 };
 
-# in a NixOS module
+# any NixOS module, with inputs in scope
 nixpkgs.overlays = [ inputs.ahole.overlays.default ];
-environment.systemPackages = [ pkgs.ahole ];
+
+# then, wherever packages are installed
+environment.systemPackages = [ pkgs.ahole ];   # or home.packages
 ```
 
-The overlay builds with your system's own nixpkgs, from the committed
-`Cargo.lock`. The `follows` line is optional: it keeps a second nixpkgs, which
-only the dev shell would use, out of your lock file. The flake's own `packages`
-output, and so `nix run`, covers x86_64-linux only.
+This package is the ordinary dynamically linked build, which is the right shape
+for a store path. The static musl binary is a separate thing, for friends who
+have no nix -- see [Development](#development).
 
 ## Usage
 
@@ -170,7 +174,12 @@ RUST_LOG=iroh=debug cargo run -- send ./some-dir    # watch the connection form
 ```
 
 The end-to-end tests run both halves with `--relay none`, so they stay on
-loopback and need no network.
+loopback and need no network. That is also why `nix build` runs them: they pass
+inside the build sandbox, which has loopback and nothing else.
+
+The package itself lives in `nix/package.nix` rather than inline in the flake,
+so `nix build`, the overlay and a bare `pkgs.callPackage ./nix/package.nix { }`
+all get the same derivation.
 
 Put your own relay settings in `.env.local` (gitignored, loaded by `.envrc`) so
 they apply inside the project without ever reaching a commit:
