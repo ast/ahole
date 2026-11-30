@@ -92,8 +92,8 @@ struct SendArgs {
     #[arg(short, long)]
     jobs: Option<usize>,
 
-    /// Where to keep the temporary blob store. Defaults to a hidden directory
-    /// beside the data, so importing can hardlink instead of copying.
+    /// Where to keep the temporary blob store; it must not exist yet.
+    /// Defaults to a hidden directory beside the data.
     #[arg(long)]
     store_dir: Option<PathBuf>,
 }
