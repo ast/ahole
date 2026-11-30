@@ -82,7 +82,7 @@ have no nix -- see [Development](#development).
 ## Usage
 
 ```
-ahole send <PATH> [--serve] [-j JOBS] [--store-dir DIR]
+ahole send <PATH> [--serve] [--ticket-only] [-j JOBS] [--store-dir DIR]
 ahole recv <TICKET> [--to DIR] [--overwrite]
 
 --relay <URL|n0|none>   home relay          [env: IROH_RELAY]

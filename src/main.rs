@@ -83,6 +83,11 @@ struct SendArgs {
     #[arg(long)]
     serve: bool,
 
+    /// Print the bare ticket on stdout and nothing else there, for scripts.
+    /// The closing summary goes to stderr instead.
+    #[arg(long)]
+    ticket_only: bool,
+
     /// How many files to import at once. Defaults to the number of cores.
     #[arg(short, long)]
     jobs: Option<usize>,

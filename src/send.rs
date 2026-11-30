@@ -163,22 +163,26 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
     }
     let ticket = BlobTicket::new(router.endpoint().addr(), tag.hash(), BlobFormat::HashSeq);
 
-    let kind = if path.is_dir() { "directory" } else { "file" };
-    println!(
-        "imported {kind} {} — {} file(s), {} in {}",
-        path.display(),
-        collection.len(),
-        HumanBytes(payload_size),
-        progress::took(import_time),
-    );
-    if common.verbose > 0 {
-        for (name, hash) in collection.iter() {
-            println!("    {} {name}", hash.fmt_short());
+    if args.ticket_only {
+        println!("{ticket}");
+    } else {
+        let kind = if path.is_dir() { "directory" } else { "file" };
+        println!(
+            "imported {kind} {} — {} file(s), {} in {}",
+            path.display(),
+            collection.len(),
+            HumanBytes(payload_size),
+            progress::took(import_time),
+        );
+        if common.verbose > 0 {
+            for (name, hash) in collection.iter() {
+                println!("    {} {name}", hash.fmt_short());
+            }
         }
+        println!();
+        println!("ahole recv {ticket}");
+        println!();
     }
-    println!();
-    println!("ahole recv {ticket}");
-    println!();
 
     let (done_tx, done_rx) = oneshot::channel();
     let watcher = AbortOnDropHandle::new(tokio::spawn(watch_provider(
@@ -208,14 +212,19 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
     // too, and dropping the handle aborts whatever is left.
     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, watcher).await;
 
-    match transfer {
-        Some(t) => println!(
+    let summary = match transfer {
+        Some(t) => format!(
             "sent {} to {} in {}",
             HumanBytes(t.bytes),
             t.peer,
             progress::took(t.elapsed)
         ),
-        None => println!("stopped"),
+        None => "stopped".to_string(),
+    };
+    if args.ticket_only {
+        eprintln!("{summary}");
+    } else {
+        println!("{summary}");
     }
     Ok(())
 }

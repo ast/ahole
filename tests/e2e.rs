@@ -170,6 +170,39 @@ fn an_existing_file_is_not_clobbered_without_asking() {
     assert!(sender.wait().unwrap().success());
 }
 
+/// `--ticket-only` is for scripts: stdout carries the ticket and nothing else.
+#[test]
+fn ticket_only_prints_just_the_ticket() {
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.pdf");
+    std::fs::write(&file, b"%PDF-1.4 not really").unwrap();
+
+    let mut sender = ahole()
+        .args(["send", "--ticket-only"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning the sender");
+    let mut stdout = BufReader::new(sender.stdout.take().expect("piped stdout"));
+    let mut ticket = String::new();
+    stdout.read_line(&mut ticket).expect("reading the ticket");
+
+    let dest = tempfile::tempdir().unwrap();
+    recv(ticket.trim_end(), dest.path());
+    assert!(dest.path().join("report.pdf").is_file());
+
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert_eq!(rest, "", "nothing but the ticket belongs on stdout");
+    let out = sender.wait_with_output().expect("waiting for the sender");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("sent "),
+        "the summary should have moved to stderr"
+    );
+}
+
 /// A signal while the sender is still importing has to clean up like any other
 /// way out: that is the slow part, and so the likeliest moment for a ctrl-c.
 #[cfg(unix)]
