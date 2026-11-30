@@ -13,6 +13,11 @@
 {
   lib,
   rustPlatform,
+  # What `ahole --version` reports beside the version number. The build has no
+  # .git to ask and no business reading the clock, so the flake passes both
+  # in from its own metadata; a bare callPackage gets "unknown".
+  gitHash ? "unknown",
+  buildTime ? "unknown",
 }:
 
 rustPlatform.buildRustPackage {
@@ -37,6 +42,7 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../build.rs
       ../src
       ../tests
     ];
@@ -46,6 +52,12 @@ rustPlatform.buildRustPackage {
   # bump. No outputHashes either: every source in Cargo.lock is crates.io, and
   # that attribute exists only for git dependencies.
   cargoLock.lockFile = ../Cargo.lock;
+
+  # Read by build.rs.
+  env = {
+    AHOLE_GIT_HASH = gitHash;
+    AHOLE_BUILD_TIME = buildTime;
+  };
 
   # Nothing to declare in nativeBuildInputs or buildInputs. The only crate here
   # that touches C is `ring`, which compiles its own sources with cc and needs

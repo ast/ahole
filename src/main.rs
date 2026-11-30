@@ -23,8 +23,19 @@ use clap::{Args, Parser, Subcommand};
 use iroh::RelayMode;
 use iroh_blobs::ticket::BlobTicket;
 
+/// What `--version` prints after the name: the version, the commit it was
+/// built from and when. The last two come from `build.rs`.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AHOLE_GIT_HASH"),
+    ", built ",
+    env!("AHOLE_BUILD_TIME"),
+    ")",
+);
+
 #[derive(Debug, Parser)]
-#[command(version, about, long_about = None)]
+#[command(version = VERSION, about, long_about = None)]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,

@@ -16,6 +16,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       rust-overlay,
       ...
@@ -36,6 +37,19 @@
       # input in every downstream lock.
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
+      # For `ahole --version`. A flake knows its own commit and when that
+      # commit was made, which stands in for the build time: the build stays
+      # reproducible, and the date still says how old the binary is.
+      buildInfo = {
+        gitHash = self.shortRev or self.dirtyShortRev or "unknown";
+        buildTime =
+          let
+            d = self.lastModifiedDate;
+            part = start: len: builtins.substring start len d;
+          in
+          "${part 0 4}-${part 4 2}-${part 6 2}T${part 8 2}:${part 10 2}:${part 12 2}Z";
+      };
+
       devSystem = "x86_64-linux";
       target = "x86_64-unknown-linux-musl";
     in
@@ -43,7 +57,7 @@
       packages = forAllSystems (
         pkgs:
         let
-          ahole = pkgs.callPackage ./nix/package.nix { };
+          ahole = pkgs.callPackage ./nix/package.nix buildInfo;
         in
         {
           inherit ahole;
@@ -55,7 +69,7 @@
       # module makes `pkgs.ahole` available to environment.systemPackages and,
       # with home-manager's useGlobalPkgs, to home.packages as well.
       overlays.default = final: _prev: {
-        ahole = final.callPackage ./nix/package.nix { };
+        ahole = final.callPackage ./nix/package.nix buildInfo;
       };
 
       devShells.${devSystem} =
