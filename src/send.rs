@@ -58,6 +58,11 @@ pub enum ImportError {
     NotUtf8(PathBuf),
 }
 
+/// How long any one step of shutting down may take. The signal handler stays
+/// installed after the first ctrl-c, so a second one does nothing: a step that
+/// hangs has to give up by itself.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// What a finished transfer tells us, for the summary line.
 #[derive(Debug)]
 struct Transfer {
@@ -126,12 +131,20 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
     };
     let import_time = started.elapsed();
 
-    let endpoint = relay::bind(
+    let endpoint = match relay::bind(
         common.relay.clone(),
         &common.relay_token,
         vec![iroh_blobs::ALPN.to_vec()],
     )
-    .await?;
+    .await
+    {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            // Still no router, so as above the store is ours to close.
+            let _ = db.shutdown().await;
+            return Err(err);
+        }
+    };
     let router = Router::builder(endpoint)
         .accept(iroh_blobs::ALPN, blobs.clone())
         .spawn();
@@ -186,10 +199,14 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
     drop(blobs);
     // `Router::shutdown` runs the blobs protocol handler's shutdown, which
     // closes the store for us — closing it again here would be an error.
-    let _ = tokio::time::timeout(Duration::from_secs(2), router.shutdown()).await;
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, router.shutdown()).await;
     drop(router);
     drop(db);
-    let _ = watcher.await;
+    // The watcher ends when the provider lets go of its event channel. If the
+    // shutdown above timed out that may never happen, and by now the signal
+    // that could have got us out has been spent — so this wait is bounded
+    // too, and dropping the handle aborts whatever is left.
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, watcher).await;
 
     match transfer {
         Some(t) => println!(
@@ -217,58 +234,68 @@ async fn import(
     overall.set_length(files.len() as u64);
 
     let parallelism = jobs.unwrap_or_else(num_cpus::get).max(1);
-    let mut imported = n0_future::stream::iter(files)
-        .map(|(name, file)| {
-            let db = db.clone();
-            let mp = mp.clone();
-            let overall = overall.clone();
-            async move {
-                let pb = mp.add(progress::bytes());
-                pb.set_message(name.clone());
-                let mut stream = db
-                    .add_path_with_opts(AddPathOptions {
-                        path: file,
-                        // Hardlink or reflink instead of copying, when the
-                        // store and the payload share a filesystem.
-                        mode: ImportMode::TryReference,
-                        format: BlobFormat::Raw,
-                    })
-                    .stream()
-                    .await;
-                let mut size = 0;
-                let tag = loop {
-                    let Some(item) = stream.next().await else {
-                        return Err(ImportError::NoTag { name }.into());
+    let mut imports = std::pin::pin!(
+        n0_future::stream::iter(files)
+            .map(|(name, file)| {
+                let db = db.clone();
+                let mp = mp.clone();
+                let overall = overall.clone();
+                async move {
+                    let pb = mp.add(progress::bytes());
+                    pb.set_message(name.clone());
+                    let mut stream = db
+                        .add_path_with_opts(AddPathOptions {
+                            path: file,
+                            // Serve the file from where it is instead of copying
+                            // it into the store. Only the hashes end up there —
+                            // and the file must not change while we serve it.
+                            mode: ImportMode::TryReference,
+                            format: BlobFormat::Raw,
+                        })
+                        .stream()
+                        .await;
+                    let mut size = 0;
+                    let tag = loop {
+                        let Some(item) = stream.next().await else {
+                            return Err(ImportError::NoTag { name }.into());
+                        };
+                        match item {
+                            AddProgressItem::Size(bytes) => {
+                                size = bytes;
+                                pb.set_length(bytes);
+                            }
+                            AddProgressItem::CopyProgress(offset) => pb.set_position(offset),
+                            AddProgressItem::CopyDone => pb.set_position(0),
+                            AddProgressItem::OutboardProgress(offset) => pb.set_position(offset),
+                            AddProgressItem::Error(source) => {
+                                pb.finish_and_clear();
+                                mp.remove(&pb);
+                                return Err(ImportError::Failed { name, source }.into());
+                            }
+                            AddProgressItem::Done(tag) => {
+                                pb.finish_and_clear();
+                                mp.remove(&pb);
+                                break tag;
+                            }
+                        }
                     };
-                    match item {
-                        AddProgressItem::Size(bytes) => {
-                            size = bytes;
-                            pb.set_length(bytes);
-                        }
-                        AddProgressItem::CopyProgress(offset) => pb.set_position(offset),
-                        AddProgressItem::CopyDone => pb.set_position(0),
-                        AddProgressItem::OutboardProgress(offset) => pb.set_position(offset),
-                        AddProgressItem::Error(source) => {
-                            pb.finish_and_clear();
-                            mp.remove(&pb);
-                            return Err(ImportError::Failed { name, source }.into());
-                        }
-                        AddProgressItem::Done(tag) => {
-                            pb.finish_and_clear();
-                            mp.remove(&pb);
-                            break tag;
-                        }
-                    }
-                };
-                overall.inc(1);
-                anyhow::Ok((name, tag, size))
+                    overall.inc(1);
+                    anyhow::Ok((name, tag, size))
+                }
+            })
+            .buffered_unordered(parallelism)
+    );
+    let mut imported = Vec::new();
+    while let Some(item) = imports.next().await {
+        match item {
+            Ok(item) => imported.push(item),
+            // One file failing fails the send, so the rest need not finish.
+            Err(err) => {
+                let _ = mp.clear();
+                return Err(err);
             }
-        })
-        .buffered_unordered(parallelism)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        }
+    }
     overall.finish_and_clear();
     mp.remove(&overall);
 
@@ -311,26 +338,64 @@ fn entries(path: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(files)
 }
 
-/// Turns provider events into a progress bar, and decides when the transfer is
-/// over: every file sent in full, and the peer has hung up (or two seconds have
-/// passed, in case it hangs around).
+/// One connected receiver, and how far it has got.
+struct Peer {
+    who: String,
+    /// Bytes of whole files this connection has been sent. Kept per connection
+    /// because two receivers that each got half do not add up to a transfer.
+    sent: Arc<AtomicU64>,
+    bar: Option<ProgressBar>,
+    first_byte: Option<Instant>,
+}
+
+impl Peer {
+    fn new(who: String) -> Self {
+        Self {
+            who,
+            sent: Arc::new(AtomicU64::new(0)),
+            bar: None,
+            first_byte: None,
+        }
+    }
+
+    fn has_it_all(&self, payload_size: u64) -> bool {
+        self.sent.load(Ordering::Relaxed) >= payload_size
+    }
+
+    fn transfer(&self, payload_size: u64) -> Transfer {
+        Transfer {
+            peer: self.who.clone(),
+            bytes: self.sent.load(Ordering::Relaxed).min(payload_size),
+            elapsed: self.first_byte.map(|t| t.elapsed()).unwrap_or_default(),
+        }
+    }
+
+    fn clear_bar(&mut self, mp: &MultiProgress) {
+        if let Some(pb) = self.bar.take() {
+            pb.finish_and_clear();
+            mp.remove(&pb);
+        }
+    }
+}
+
+/// Turns provider events into progress bars, one per receiver, and decides
+/// when the transfer is over: one receiver has been sent every file in full,
+/// and has hung up (or two seconds have passed, in case it hangs around).
 async fn watch_provider(
     mp: MultiProgress,
     mut events: mpsc::Receiver<ProviderMessage>,
     payload_size: u64,
     done: oneshot::Sender<Transfer>,
 ) {
-    let mut peers: HashMap<u64, String> = HashMap::new();
+    let unknown = || Peer::new("?".to_string());
+    let mut peers: HashMap<u64, Peer> = HashMap::new();
     let mut requests = FuturesUnordered::new();
-    let sent = Arc::new(AtomicU64::new(0));
-    let mut bar: Option<ProgressBar> = None;
     let mut done = Some(done);
-    let mut first_byte: Option<Instant> = None;
-    let mut peer = String::from("?");
+    // Who the grace period is running for, while it runs.
+    let mut finished: Option<Transfer> = None;
     let mut grace: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
-        let complete = sent.load(Ordering::Relaxed) >= payload_size;
         tokio::select! {
             biased;
             event = events.recv() => {
@@ -341,27 +406,25 @@ async fn watch_provider(
                             .endpoint_id
                             .map(|id| id.fmt_short().to_string())
                             .unwrap_or_else(|| "?".to_string());
-                        peers.insert(msg.connection_id, who);
+                        peers.entry(msg.connection_id).or_insert_with(unknown).who = who;
                     }
                     ProviderMessage::ConnectionClosed(msg) => {
-                        peers.remove(&msg.connection_id);
+                        let Some(mut peer) = peers.remove(&msg.connection_id) else {
+                            continue;
+                        };
+                        peer.clear_bar(&mp);
                         // The peer got everything and went away: that is the
                         // cleanest possible "we are finished" signal.
-                        if complete && let Some(tx) = done.take() {
-                            let _ = tx.send(Transfer {
-                                peer: peer.clone(),
-                                bytes: sent.load(Ordering::Relaxed).min(payload_size),
-                                elapsed: first_byte.map(|t| t.elapsed()).unwrap_or_default(),
-                            });
+                        if peer.has_it_all(payload_size) && let Some(tx) = done.take() {
+                            let _ = tx.send(peer.transfer(payload_size));
                         }
                     }
                     ProviderMessage::GetRequestReceivedNotify(msg) => {
-                        peer = peers
-                            .get(&msg.connection_id)
-                            .cloned()
-                            .unwrap_or_else(|| "?".to_string());
-                        first_byte.get_or_insert_with(Instant::now);
-                        let pb = bar
+                        let id = msg.connection_id;
+                        let peer = peers.entry(id).or_insert_with(unknown);
+                        peer.first_byte.get_or_insert_with(Instant::now);
+                        let pb = peer
+                            .bar
                             .get_or_insert_with(|| {
                                 let pb = mp.add(progress::bytes());
                                 pb.set_length(payload_size);
@@ -369,40 +432,45 @@ async fn watch_provider(
                                 pb
                             })
                             .clone();
+                        let sent = peer.sent.clone();
                         let ranges = msg.request.ranges.clone();
-                        requests.push(track_request(pb, sent.clone(), ranges, msg.rx));
+                        requests.push(async move {
+                            track_request(pb, sent, ranges, msg.rx).await;
+                            id
+                        });
                     }
                     _ => {}
                 }
             }
-            Some(()) = requests.next(), if !requests.is_empty() => {
-                if sent.load(Ordering::Relaxed) >= payload_size && grace.is_none() {
+            Some(id) = requests.next(), if !requests.is_empty() => {
+                if grace.is_none()
+                    && let Some(peer) = peers.get(&id)
+                    && peer.has_it_all(payload_size)
+                {
                     // Everything is on the wire. Give the peer a moment to
                     // close the connection itself before we pull it down.
+                    finished = Some(peer.transfer(payload_size));
                     grace = Some(Box::pin(tokio::time::sleep(Duration::from_secs(2))));
                 }
             }
             () = async { grace.as_mut().expect("guarded by is_some").await }, if grace.is_some() => {
                 grace = None;
-                if let Some(tx) = done.take() {
-                    let _ = tx.send(Transfer {
-                        peer: peer.clone(),
-                        bytes: sent.load(Ordering::Relaxed).min(payload_size),
-                        elapsed: first_byte.map(|t| t.elapsed()).unwrap_or_default(),
-                    });
+                if let Some(transfer) = finished.take()
+                    && let Some(tx) = done.take()
+                {
+                    let _ = tx.send(transfer);
                 }
             }
         }
     }
 
-    if let Some(pb) = bar {
-        pb.finish_and_clear();
-        mp.remove(&pb);
+    for peer in peers.values_mut() {
+        peer.clear_bar(&mp);
     }
 }
 
-/// Follows one get request: drives the bar while it runs, and adds each file
-/// to `sent` once the provider has sent all of it.
+/// Follows one get request: drives the receiver's bar while it runs, and adds
+/// each file to that receiver's `sent` once the provider has sent all of it.
 ///
 /// A file only counts when the request asked for the whole of it. A receiver
 /// starts by probing the last chunk of every file to learn the sizes and then

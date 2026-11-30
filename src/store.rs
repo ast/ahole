@@ -21,7 +21,8 @@ impl ScratchDir {
     pub fn create(path: PathBuf) -> Result<Self> {
         anyhow::ensure!(
             !path.exists(),
-            "scratch directory {} already exists — a previous run may still be going",
+            "scratch directory {} already exists — a previous run may still be going; \
+             if none is, it was left behind by one that was killed, and can be deleted",
             path.display()
         );
         std::fs::create_dir_all(&path)
@@ -44,18 +45,16 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Where the sender's store goes: *beside the file being sent*, not in `/tmp`.
+/// Where the sender's store goes: beside the file being sent.
 ///
-/// `ImportMode::TryReference` hardlinks or reflinks the payload into the store
-/// when both live on one filesystem, and falls back to a full copy when they
-/// don't. For a multi-gigabyte file that is the difference between instant and
-/// a coffee break — and `/tmp` is frequently a different (and much smaller)
-/// filesystem than the one holding your data.
+/// `ImportMode::TryReference` leaves the payload where it is, so what lands
+/// here is small: the hash trees, and any file tiny enough to be inlined.
 pub fn send_dir(beside: &Path) -> PathBuf {
     beside.join(format!(".ahole-send-{:016x}", rand::rng().random::<u64>()))
 }
 
-/// The receiver's store, inside the target directory for the same reason.
+/// The receiver's store, inside the target directory: being on the same
+/// filesystem is what lets a finished download be renamed into place.
 pub fn recv_dir(target: &Path, hash: &Hash) -> PathBuf {
     target.join(format!(".ahole-recv-{}", hash.to_hex()))
 }

@@ -131,9 +131,10 @@ tampered byte fails the transfer rather than landing on disk.
 `send` imports the path into a temporary `iroh-blobs` store, hashing every file
 with BLAKE3, and ties them together in a *collection* — a list of (name, hash)
 pairs — so names and sizes travel with the data. Even a single file gets one.
-The store lives in a hidden directory *beside the data*, not in `/tmp`, so
-`ImportMode::TryReference` can hardlink instead of copying: 1 GiB imports in
-about a second.
+The files themselves are not copied: with `ImportMode::TryReference` the store
+reads them where they are and keeps only the hashes, so 1 GiB imports in about
+a second — and the files must not change while they are being served. The
+store lives in a hidden directory beside the data.
 
 The ticket is the collection's root hash plus the sender's address. `recv`
 dials it, asks for the size of every child, fetches just the two small blobs
@@ -156,7 +157,6 @@ in both directions.
 
 - No resume across runs: the receiver's scratch store is deleted when it stops,
   so an interrupted transfer starts over.
-- Exports copy out of the store, so a receive briefly needs twice the space.
 - Symlinks are skipped, and empty directories are not sent (only files are).
 
 ## Development

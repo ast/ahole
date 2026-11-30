@@ -1,7 +1,11 @@
 //! The receiving half: dial the sender named in the ticket, learn what is on
 //! offer, pull it, and write it out under the names the sender chose.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use indicatif::{HumanBytes, MultiProgress};
@@ -25,6 +29,9 @@ use crate::{CommonArgs, RecvArgs, progress, relay, signals, store};
 /// list. 32 MiB is a lot of filenames and nowhere near enough to hurt.
 const MAX_HASH_SEQ: u64 = 1024 * 1024 * 32;
 
+/// How long closing the endpoint, and then the store, may each take.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Names arrive from whoever made the ticket, so they are checked, not trusted.
 #[derive(Debug, Error)]
 pub enum NameError {
@@ -32,6 +39,8 @@ pub enum NameError {
     Unsafe(String),
     #[error("{0} already exists — pass --overwrite to replace it")]
     Exists(PathBuf),
+    #[error("the sender offered {0} twice, or as both a file and a directory")]
+    Clash(PathBuf),
 }
 
 pub async fn run(args: RecvArgs, common: &CommonArgs) -> Result<()> {
@@ -58,10 +67,17 @@ pub async fn run(args: RecvArgs, common: &CommonArgs) -> Result<()> {
         () = interrupted => Err(anyhow::anyhow!("interrupted")),
     };
 
-    endpoint.close().await;
-    db.shutdown().await.context("closing the blob store")?;
+    // Both steps are bounded: the signal that could interrupt them has been
+    // spent by now, and a hang here would leave only SIGKILL, which is the one
+    // way out that leaves the scratch store behind.
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, endpoint.close()).await;
+    let closed = match tokio::time::timeout(SHUTDOWN_TIMEOUT, db.shutdown()).await {
+        Ok(closed) => closed.context("closing the blob store"),
+        Err(_) => Err(anyhow::anyhow!("the blob store did not close in time")),
+    };
     drop(scratch);
-    result
+    // Whatever went wrong with the transfer is the error worth reporting.
+    result.and(closed)
 }
 
 async fn fetch(
@@ -183,8 +199,12 @@ async fn export(
             .export_with_opts(ExportOptions {
                 hash: *hash,
                 target: target.clone(),
-                // Copy, not reference: the store is deleted when we are done.
-                mode: ExportMode::Copy,
+                // The store sits inside the target directory, so this is a
+                // rename: the file appears under its final name whole or
+                // not at all, and never takes up its size twice. It then
+                // belongs to the destination, so removing the store
+                // afterwards leaves it alone.
+                mode: ExportMode::TryReference,
             })
             .stream()
             .await;
@@ -211,15 +231,27 @@ async fn export(
 }
 
 /// Maps collection names onto local paths, refusing anything that would escape
-/// the target directory or clobber an existing file.
+/// the target directory, clobber an existing file, or collide with another
+/// name in the same collection.
 fn plan(collection: &Collection, target: &Path, overwrite: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::with_capacity(collection.len());
+    let mut seen = HashSet::new();
     for (name, _) in collection.iter() {
         let path = export_path(target, name)?;
         if path.exists() && !overwrite {
             return Err(NameError::Exists(path).into());
         }
+        if !seen.insert(path.clone()) {
+            return Err(NameError::Clash(path).into());
+        }
         paths.push(path);
+    }
+    // A name that is also a folder in another name cannot be both on disk.
+    for path in &paths {
+        let folders = path.ancestors().skip(1).take_while(|dir| *dir != target);
+        if let Some(clash) = folders.into_iter().find(|dir| seen.contains(*dir)) {
+            return Err(NameError::Clash(clash.to_path_buf()).into());
+        }
     }
     Ok(paths)
 }
@@ -264,6 +296,22 @@ mod tests {
             export_path(target, "notes.txt").unwrap(),
             Path::new("/tmp/downloads/notes.txt")
         );
+    }
+
+    #[test]
+    fn names_that_collide_are_refused() {
+        let target = Path::new("/nonexistent/downloads");
+        let offer = |names: &[&str]| {
+            let collection: Collection = names
+                .iter()
+                .map(|name| (name.to_string(), iroh_blobs::Hash::new(name)))
+                .collect();
+            plan(&collection, target, false)
+        };
+        assert!(offer(&["a/b", "a/c", "d"]).is_ok());
+        assert!(offer(&["a", "a"]).is_err(), "the same name twice");
+        assert!(offer(&["a", "a/b"]).is_err(), "a file and a folder");
+        assert!(offer(&["a/b/c", "a"]).is_err(), "a folder and a file");
     }
 
     #[test]
