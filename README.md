@@ -163,7 +163,8 @@ detect when one receiver has been sent every file and has disconnected, which
 is how it knows to exit.
 
 Both sides remove their temporary store on exit, including on ctrl-c and
-`SIGTERM`.
+`SIGTERM`. Each store holds a lock file that its owner keeps locked, which is
+how a later run recognises and removes a store left behind by a killed one.
 
 The wire protocol is stock iroh: `iroh_blobs::ALPN`, the `BlobsProtocol`
 handler, the standard collection format and `BlobTicket`. Tickets are
@@ -173,15 +174,15 @@ directions.
 ## Limitations
 
 - Transfers do not resume. An interrupted receive starts over.
-- Files must not change while they are being served; a changed file fails
-  verification on the receiving side.
+- Files must not change while they are being served. The sender checks every
+  two seconds and stops with an error naming the first file that was changed
+  or deleted.
 - Only regular files are sent. Symlinks are skipped and empty directories are
   not recreated.
 - File names must be valid UTF-8.
 - A process that is killed outright (`SIGKILL`) leaves its `.ahole-send-*` or
-  `.ahole-recv-*` directory behind. It is safe to delete, and a leftover
-  `.ahole-recv-*` directory must be deleted before the same ticket can be
-  received into that directory again.
+  `.ahole-recv-*` directory behind. The next `ahole` run in the same directory
+  removes it.
 
 ## Development
 

@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -63,6 +63,17 @@ pub enum ImportError {
 /// hangs has to give up by itself.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How often the sender looks at the files it is offering.
+const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How the wait for a receiver ended.
+enum Outcome {
+    Sent(Transfer),
+    Stopped,
+    /// A file changed or went away under us; the name is the collection's.
+    SourceChanged(String),
+}
+
 /// What a finished transfer tells us, for the summary line.
 #[derive(Debug)]
 struct Transfer {
@@ -88,11 +99,15 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
         .context("cannot send the filesystem root")?
         .to_path_buf();
 
-    let scratch = store::ScratchDir::create(
-        args.store_dir
-            .clone()
-            .unwrap_or_else(|| store::send_dir(&root)),
-    )?;
+    let scratch = store::ScratchDir::create(match &args.store_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            // Our own corner of the directory, so ours to tidy: whatever
+            // killed runs left here goes before we add to it.
+            store::sweep(&root);
+            store::send_dir(&root)
+        }
+    })?;
     let mp = progress::multi(!common.no_progress);
     let db = FsStore::load(scratch.path())
         .await
@@ -119,7 +134,7 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
         imported = import(&path, &root, blobs.store(), &mp, args.jobs) => imported,
         () = &mut interrupted => Err(anyhow::anyhow!("interrupted")),
     };
-    let (tag, collection, payload_size) = match imported {
+    let (tag, collection, payload_size, sources) = match imported {
         Ok(imported) => imported,
         Err(err) => {
             // Nothing is being served yet, so there is no router to close the
@@ -192,9 +207,12 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
         done_tx,
     )));
 
-    let transfer = tokio::select! {
-        done = done_rx, if !args.serve => done.ok(),
-        () = &mut interrupted => None,
+    let outcome = tokio::select! {
+        done = done_rx, if !args.serve => done.map_or(Outcome::Stopped, Outcome::Sent),
+        () = &mut interrupted => Outcome::Stopped,
+        // Nobody can fetch this any more, and a receiver that tries is only
+        // told the stream was reset — so say why, and stop.
+        name = sources_changed(sources) => Outcome::SourceChanged(name),
     };
 
     // Dropping the tag unprotects the data; everything else here is about
@@ -212,14 +230,17 @@ pub async fn run(args: SendArgs, common: &CommonArgs) -> Result<()> {
     // too, and dropping the handle aborts whatever is left.
     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, watcher).await;
 
-    let summary = match transfer {
-        Some(t) => format!(
+    let summary = match outcome {
+        Outcome::Sent(t) => format!(
             "sent {} to {} in {}",
             HumanBytes(t.bytes),
             t.peer,
             progress::took(t.elapsed)
         ),
-        None => "stopped".to_string(),
+        Outcome::Stopped => "stopped".to_string(),
+        Outcome::SourceChanged(name) => {
+            anyhow::bail!("{name} changed or was deleted while it was being served")
+        }
     };
     if args.ticket_only {
         eprintln!("{summary}");
@@ -237,61 +258,68 @@ async fn import(
     db: &Store,
     mp: &MultiProgress,
     jobs: Option<usize>,
-) -> Result<(TempTag, Collection, u64)> {
+) -> Result<(TempTag, Collection, u64, Vec<Source>)> {
     let files = entries(path, root)?;
+    let sources = files.clone();
     let overall = mp.add(progress::counter("importing"));
     overall.set_length(files.len() as u64);
 
     let parallelism = jobs.unwrap_or_else(num_cpus::get).max(1);
     let mut imports = std::pin::pin!(
         n0_future::stream::iter(files)
-            .map(|(name, file)| {
-                let db = db.clone();
-                let mp = mp.clone();
-                let overall = overall.clone();
-                async move {
-                    let pb = mp.add(progress::bytes());
-                    pb.set_message(name.clone());
-                    let mut stream = db
-                        .add_path_with_opts(AddPathOptions {
-                            path: file,
-                            // Serve the file from where it is instead of copying
-                            // it into the store. Only the hashes end up there —
-                            // and the file must not change while we serve it.
-                            mode: ImportMode::TryReference,
-                            format: BlobFormat::Raw,
-                        })
-                        .stream()
-                        .await;
-                    let mut size = 0;
-                    let tag = loop {
-                        let Some(item) = stream.next().await else {
-                            return Err(ImportError::NoTag { name }.into());
+            .map(
+                |Source {
+                     name, path: file, ..
+                 }| {
+                    let db = db.clone();
+                    let mp = mp.clone();
+                    let overall = overall.clone();
+                    async move {
+                        let pb = mp.add(progress::bytes());
+                        pb.set_message(name.clone());
+                        let mut stream = db
+                            .add_path_with_opts(AddPathOptions {
+                                path: file,
+                                // Serve the file from where it is instead of copying
+                                // it into the store. Only the hashes end up there —
+                                // and the file must not change while we serve it.
+                                mode: ImportMode::TryReference,
+                                format: BlobFormat::Raw,
+                            })
+                            .stream()
+                            .await;
+                        let mut size = 0;
+                        let tag = loop {
+                            let Some(item) = stream.next().await else {
+                                return Err(ImportError::NoTag { name }.into());
+                            };
+                            match item {
+                                AddProgressItem::Size(bytes) => {
+                                    size = bytes;
+                                    pb.set_length(bytes);
+                                }
+                                AddProgressItem::CopyProgress(offset) => pb.set_position(offset),
+                                AddProgressItem::CopyDone => pb.set_position(0),
+                                AddProgressItem::OutboardProgress(offset) => {
+                                    pb.set_position(offset)
+                                }
+                                AddProgressItem::Error(source) => {
+                                    pb.finish_and_clear();
+                                    mp.remove(&pb);
+                                    return Err(ImportError::Failed { name, source }.into());
+                                }
+                                AddProgressItem::Done(tag) => {
+                                    pb.finish_and_clear();
+                                    mp.remove(&pb);
+                                    break tag;
+                                }
+                            }
                         };
-                        match item {
-                            AddProgressItem::Size(bytes) => {
-                                size = bytes;
-                                pb.set_length(bytes);
-                            }
-                            AddProgressItem::CopyProgress(offset) => pb.set_position(offset),
-                            AddProgressItem::CopyDone => pb.set_position(0),
-                            AddProgressItem::OutboardProgress(offset) => pb.set_position(offset),
-                            AddProgressItem::Error(source) => {
-                                pb.finish_and_clear();
-                                mp.remove(&pb);
-                                return Err(ImportError::Failed { name, source }.into());
-                            }
-                            AddProgressItem::Done(tag) => {
-                                pb.finish_and_clear();
-                                mp.remove(&pb);
-                                break tag;
-                            }
-                        }
-                    };
-                    overall.inc(1);
-                    anyhow::Ok((name, tag, size))
+                        overall.inc(1);
+                        anyhow::Ok((name, tag, size))
+                    }
                 }
-            })
+            )
             .buffered_unordered(parallelism)
     );
     let mut imported = Vec::new();
@@ -318,18 +346,62 @@ async fn import(
         .unzip::<_, _, Collection, Vec<_>>();
     let tag = collection.clone().store(db).await?;
     drop(tags);
-    Ok((tag, collection, payload_size))
+    Ok((tag, collection, payload_size, sources))
 }
 
-/// The (name, path) pairs to import: every regular file under `path`, named
-/// relative to `root`. Symlinks are skipped rather than followed.
-fn entries(path: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// A file on offer, and what it looked like when we found it.
+///
+/// Files are served from where they are, not from a copy, so one that changes
+/// or disappears afterwards can no longer be sent. Size and modification time
+/// are what we go by to notice.
+#[derive(Debug, Clone)]
+struct Source {
+    name: String,
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Source {
+    fn changed(&self) -> bool {
+        match std::fs::metadata(&self.path) {
+            Ok(now) => {
+                !now.is_file() || now.len() != self.len || now.modified().ok() != self.modified
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+/// Resolves with the name of the first file that is no longer what it was
+/// when it was imported, and not at all while every file is.
+async fn sources_changed(sources: Vec<Source>) -> String {
+    let sources = Arc::new(sources);
+    loop {
+        tokio::time::sleep(SOURCE_CHECK_INTERVAL).await;
+        let sources = sources.clone();
+        let changed = tokio::task::spawn_blocking(move || {
+            sources
+                .iter()
+                .find(|source| source.changed())
+                .map(|source| source.name.clone())
+        });
+        if let Ok(Some(name)) = changed.await {
+            return name;
+        }
+    }
+}
+
+/// The files to import: every regular file under `path`, named relative to
+/// `root`. Symlinks are skipped rather than followed.
+fn entries(path: &Path, root: &Path) -> Result<Vec<Source>> {
     let mut files = Vec::new();
     for entry in WalkDir::new(path) {
         let entry = entry.context("walking the directory")?;
         if !entry.file_type().is_file() {
             continue;
         }
+        let metadata = entry.metadata().context("walking the directory")?;
         let file = entry.into_path();
         let relative = file
             .strip_prefix(root)
@@ -339,7 +411,12 @@ fn entries(path: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
             .ok_or_else(|| ImportError::NotUtf8(relative.to_path_buf()))?
             // Collection names are '/'-separated regardless of the platform.
             .replace(std::path::MAIN_SEPARATOR, "/");
-        files.push((name, file));
+        files.push(Source {
+            name,
+            path: file,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
     }
     if files.is_empty() {
         return Err(ImportError::Empty(path.to_path_buf()).into());
@@ -536,7 +613,7 @@ mod tests {
 
         let files = entries(&file, dir.path()).unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].0, "holiday.zip");
+        assert_eq!(files[0].name, "holiday.zip");
     }
 
     #[test]
@@ -550,10 +627,33 @@ mod tests {
         let mut names: Vec<_> = entries(&holiday, dir.path())
             .unwrap()
             .into_iter()
-            .map(|(name, _)| name)
+            .map(|source| source.name)
             .collect();
         names.sort();
         assert_eq!(names, ["holiday/notes.txt", "holiday/raw/IMG_1.jpg"]);
+    }
+
+    #[test]
+    fn a_source_that_changes_or_goes_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept.txt");
+        let grown = dir.path().join("grown.txt");
+        let gone = dir.path().join("gone.txt");
+        for file in [&kept, &grown, &gone] {
+            std::fs::write(file, b"data").unwrap();
+        }
+        let sources = entries(dir.path(), dir.path()).unwrap();
+        assert!(sources.iter().all(|source| !source.changed()));
+
+        std::fs::write(&grown, b"more data").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let mut changed: Vec<_> = sources
+            .iter()
+            .filter(|source| source.changed())
+            .map(|source| source.name.as_str())
+            .collect();
+        changed.sort();
+        assert_eq!(changed, ["gone.txt", "grown.txt"]);
     }
 
     #[test]

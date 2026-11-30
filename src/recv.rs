@@ -53,6 +53,7 @@ pub async fn run(args: RecvArgs, common: &CommonArgs) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("cannot read {}", args.to.display()))?;
 
+    store::sweep(&target);
     let scratch = store::ScratchDir::create(store::recv_dir(&target, &args.ticket.hash()))?;
     let mp = progress::multi(!common.no_progress);
     let db = FsStore::load(scratch.path())

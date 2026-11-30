@@ -203,6 +203,93 @@ fn ticket_only_prints_just_the_ticket() {
     );
 }
 
+/// Files are served from where they are, so one that is deleted leaves the
+/// sender with nothing to give. It has to say so and stop, not wait for ever.
+#[test]
+fn a_sender_stops_when_its_file_is_deleted() {
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.pdf");
+    std::fs::write(&file, vec![7u8; 300 * 1024]).unwrap();
+
+    let mut sender = ahole()
+        .args(["send", "--ticket-only"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning the sender");
+    let mut stdout = BufReader::new(sender.stdout.take().expect("piped stdout"));
+    let mut ticket = String::new();
+    stdout.read_line(&mut ticket).expect("reading the ticket");
+    assert!(!ticket.trim().is_empty(), "the sender printed no ticket");
+
+    std::fs::remove_file(&file).unwrap();
+    let out = sender.wait_with_output().expect("waiting for the sender");
+    assert!(!out.status.success(), "the sender should report a failure");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("report.pdf changed or was deleted"),
+        "the sender should name the file: {stderr}"
+    );
+    assert!(!has_scratch(src.path()), "sender left a scratch directory");
+}
+
+/// A killed sender cannot clean up after itself, so the next one to run in
+/// the same place does it.
+#[cfg(unix)]
+#[test]
+fn the_next_send_removes_what_a_killed_one_left() {
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("notes.txt");
+    std::fs::write(&file, b"notes worth keeping").unwrap();
+
+    let (mut killed, _ticket) = start_send(&file);
+    killed.kill().expect("killing the sender");
+    killed.wait().expect("waiting for the killed sender");
+    assert_eq!(
+        scratch_count(src.path()),
+        1,
+        "a kill should leave its store"
+    );
+
+    let (mut sender, _ticket) = start_send(&file);
+    assert_eq!(
+        scratch_count(src.path()),
+        1,
+        "only the running sender's store should be there"
+    );
+    let status = Command::new("kill")
+        .args(["-TERM", &sender.id().to_string()])
+        .status()
+        .expect("running kill");
+    assert!(status.success());
+    sender.wait().expect("waiting for the sender");
+    assert_eq!(scratch_count(src.path()), 0);
+}
+
+/// The same on the receiving side: a store left in the target directory by a
+/// killed receive is gone after the next receive there.
+#[test]
+fn a_receive_removes_a_leftover_store() {
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.pdf");
+    std::fs::write(&file, b"%PDF-1.4 not really").unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    let leftover = dest.path().join(".ahole-recv-leftover");
+    std::fs::create_dir(&leftover).unwrap();
+    std::fs::write(leftover.join("lock"), b"").unwrap();
+
+    let (mut sender, ticket) = start_send(&file);
+    recv(&ticket, dest.path());
+    assert!(dest.path().join("report.pdf").is_file());
+    assert!(
+        !has_scratch(dest.path()),
+        "the leftover store is still there"
+    );
+    assert!(sender.wait().unwrap().success());
+}
+
 /// A signal while the sender is still importing has to clean up like any other
 /// way out: that is the slow part, and so the likeliest moment for a ctrl-c.
 #[cfg(unix)]
@@ -257,8 +344,13 @@ fn an_interrupted_import_leaves_no_scratch() {
 
 /// True if the directory holds one of our `.ahole-*` scratch stores.
 fn has_scratch(dir: &Path) -> bool {
+    scratch_count(dir) > 0
+}
+
+fn scratch_count(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
-        .any(|e| e.file_name().to_string_lossy().starts_with(".ahole-"))
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".ahole-"))
+        .count()
 }
